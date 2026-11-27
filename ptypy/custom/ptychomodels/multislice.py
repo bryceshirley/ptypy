@@ -1,11 +1,16 @@
 """
-Multislice engine for ptychography, backed by ptychomodels.
+Multislice: the forward sweep and the rules that step it.
 
-The Lie-Trotter sweep with 3PIE or Adam driving it. Everything
-host-side is in ptychomodels_base, shared with the Born engine.
+THE RULE IS THE ENGINE, as in born.py: MultisliceGradientSweep holds the
+sweep and both updates but is not registered, and each engine below
+fixes one rule, so there is no [step] to set.
+
+  ThreePIERecons        the per-view 3PIE step: forward sweep, modulus
+      projection, backward sweep, one position at a time.
+  MultisliceAdamRecons  Adam on the analytic gradient, over a batch.
 """
-
 import torch
+
 from ptychomodels import (
     modulus_projection,
     multislice_gradients,
@@ -13,28 +18,20 @@ from ptychomodels import (
     pie3_projection_step,
 )
 
-from ptypy.custom.ptychomodels_base import PtychoModelsEngine
-from ptypy.engines import register
+from .core.base import PtychoModelsEngine
 from ptypy.utils.verbose import logger
+from ptypy.engines import register
 
 
-@register()
-class Multislice_ptychomodels(PtychoModelsEngine):
-    """
+class MultisliceGradientSweep(PtychoModelsEngine):
+    """The multislice sweep and both of its updates. NOT REGISTERED.
+
     Defaults:
 
     [name]
-    default = Multislice_ptychomodels
+    default = MultisliceGradientSweep
     type = str
     help =
-
-    [step]
-    default = 3pie
-    type = str
-    help = Step rule: '3pie' or 'adam'
-    doc = '3pie' is the sequential projection step; at one slice it is ePIE. 'adam' is a
-          descent on the amplitude fidelity instead, taking alpha and beta as the object and
-          probe learning rates, so their default of 1.0 has to be lowered.
 
     [beta_wave]
     default = 1.0
@@ -45,8 +42,8 @@ class Multislice_ptychomodels(PtychoModelsEngine):
           a deep stack needs to update its front slices.
     """
 
-    STEPS = ("3pie", "adam")
     MODEL = "multislice"
+    STEPS = ("3pie", "adam")
 
     def __init__(self, ptycho_parent, pars=None):
         super().__init__(ptycho_parent, pars)
@@ -71,8 +68,6 @@ class Multislice_ptychomodels(PtychoModelsEngine):
                " (no propagation; 3pie is ePIE)" if N == 1 else "", self._step)
         )
 
-    def _core_fn(self):
-        return self._adam_core if self._step == "adam" else self._pie_core
 
     def _on_grid(self, patch):
         """The patch on the propagation grid, padded with ones: the sweep
@@ -82,6 +77,9 @@ class Multislice_ptychomodels(PtychoModelsEngine):
         grid = patch.new_ones(patch.shape[:3] + self._grid)
         grid[self._centre] = patch
         return grid
+
+    def _core_fn(self):
+        return self._adam_core if self._step == "adam" else self._pie_core
 
     @torch.no_grad()
     def _update_view(self, pos, do_probe):
@@ -129,3 +127,81 @@ class Multislice_ptychomodels(PtychoModelsEngine):
         for k, pos in enumerate(positions.tolist()):
             self._accumulate_error(pos, pattern[k][None])
         return self._crop(grad_O), self._crop(grad_probe)
+
+
+@register()
+class ThreePIERecons(MultisliceGradientSweep):
+    """Multislice with the per-view 3PIE step.
+
+    Forward sweep, modulus projection, backward sweep, one position at a
+    time: the Gauss-Seidel rule of Maiden et al., where each position
+    reads the slices the previous one has just written. The correction
+    is carried between slices by [beta_wave], and the sweep works in
+    exit waves rather than far fields, so no round trip to the detector
+    plane is paid per slice.
+
+    Not batchable: a batch would be a different algorithm rather than an
+    approximation of this one. Use MultisliceAdamRecons for that.
+
+    Defaults:
+
+    [name]
+    default = ThreePIERecons
+    type = str
+    help =
+    """
+
+    STEPS = ("3pie",)
+    BATCHED_STEPS = ()
+    MODEL = "multislice, 3PIE"
+
+
+@register()
+class MultisliceAdamRecons(MultisliceGradientSweep):
+    """Multislice with Adam on the analytic gradient, over a batch.
+
+    multislice_gradients supplies the gradient of the amplitude
+    fidelity through the whole stack; Adam drives it. Unlike 3PIE there
+    is no ordering between positions inside an iteration, so the batch
+    is a genuine simultaneous update rather than a reordering, and the
+    sweep runs under no_grad with the gradients written analytically
+    into .grad -- a tape over a 44-slice stack would hold the whole
+    forward sweep per position.
+
+    Defaults:
+
+    [name]
+    default = MultisliceAdamRecons
+    type = str
+    help =
+
+    [batch_size]
+    default = 8
+    type = int
+    lowlim = 1
+    help = Scan positions per update
+
+    [alpha]
+    default = 0.01
+    type = float
+    lowlim = 0.0
+    help = Object learning rate
+    doc = An Adam LEARNING RATE, not the projection step size the base
+          declares. The inherited 1.0 is a projection step and diverges here:
+          on the aphid it put the first iteration at 9e5 against 3e2 for the
+          per-view rules. 0.01 is the rate the aphid runs use; NanoMAX was
+          stable to 8e-3.
+
+    [beta]
+    default = 0.01
+    type = float
+    lowlim = 0.0
+    help = Probe learning rate
+    doc = Adam's step is in parameter units, so this carries the ratio of the
+          two moduli and is not tied to the object's rate. Raise it when the
+          probe lags; NanoMAX wanted 60x the object's.
+    """
+
+    STEPS = ("adam",)
+    BATCHED_STEPS = ("adam",)
+    MODEL = "multislice, adam"

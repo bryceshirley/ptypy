@@ -10,118 +10,143 @@ inherits the rest including the parameters below, which ptypy's parse_doc
 picks up from this base class.
 """
 
+import os
+
 import numpy as np
 import torch
 from ptychomodels import intensity
 
-from ptypy.custom.multislice_utils import normalize_slice_pad, slice_bandlimit
-from ptypy.engines import stochastic
+from ptypy.custom.multislice_utils import normalize_slice_pad
+from ptypy.core.manager import (
+    Bragg3dModel,
+    BlockFull,
+    BlockVanilla,
+    Full,
+    Vanilla,
+)
+from ptypy.engines.base import PositionCorrectionEngine
+
+from .geometry import Geometry
+from .plotting import plot_error_history, plot_progress, plot_summary
+from .runlog import RunLogging
 from ptypy.utils.verbose import logger
 
 __all__ = [
     "PtychoModelsEngine",
     "farfield_chirp",
+    "nearfield_kernel",
     "slice_containers",
     "slice_step_kernel",
 ]
 
 
-def slice_containers(ob, n):
-    """n copies of the object container, under IDs no other engine has taken:
-    ptypy answers a duplicate container ID with an UnboundLocalError rather
-    than a message."""
-    pool = getattr(ob.owner, "containers", {})
-    out = []
-    for i in range(n):
-        ID, k = f"{ob.ID}_o_{i}", 1
-        while ID in pool:
-            ID = f"{ob.ID}_o{k}_{i}"
-            k += 1
-        out.append(ob.copy(ID))
-    return out
 
 
-def slice_step_kernel(geom, slice_thickness, n_slices, pad=1, bandlimit=True):
-    """The single-gap angular-spectrum kernel on the (optionally padded)
-    propagation grid, as [*pshape] complex128.
-
-    ptychomodels raises it to whatever powers a model needs — the
-    cumulative powers for the Born series, one step at a time for the
-    multislice sweep — which is what keeps the two the same operator and
-    the exactness at order = N exact. Evaluating ptypy's geometry
-    separately at each depth z_j would be slightly different kernels, and
-    the two models would stop agreeing where they should.
-
-    The band limit is therefore taken at the FULL depth rather than at
-    the gap: the mask is a support, so the conservative one is the one
-    that survives being raised to a power.
-    """
-    from ptypy.core import geometry
-    from ptypy.utils import Param
-
-    energy = float(np.ravel(geom.energy)[0])
-    pshape = tuple(int(v) * int(pad) for v in geom.shape)
-    gaps = (
-        slice_thickness
-        if isinstance(slice_thickness, (list, tuple))
-        else [slice_thickness] * (n_slices - 1)
-    )
-    if len(set(gaps)) > 1:
-        raise NotImplementedError("this engine takes a uniform slice separation")
-    if not gaps:
-        # ptypy's geometry raises on a zero distance rather than returning identity
-        return np.ones(pshape, dtype=np.complex128), pshape
-
-    gpar = Param()
-    gpar.energy = energy
-    gpar.psize = geom.resolution
-    gpar.shape = pshape
-    gpar.propagation = "nearfield"
-    gpar.distance = gaps[0] if gaps else 0.0
-    # an ownerless Geo pins its propagator to complex64; rebuild at full
-    # precision through the public helper. The kernel is NaN in the evanescent region.
-    G = geometry.Geo(owner=None, pars=gpar)
-    kernel = np.nan_to_num(
-        np.asarray(geometry.get_propagator(G.p, dtype=np.complex128).kernel, dtype=np.complex128)
-    )
-    if bandlimit:
-        kernel = kernel * slice_bandlimit(
-            kernel.shape, geom.resolution, energy, sum(gaps) or 1.0
-        )
-    return kernel, pshape
 
 
-def farfield_chirp(propagator, tol=1e-5):
-    """The entrance-plane chirp of a ptypy far-field propagator, or None when
-    the geometry needs none. Only pre_fft is kept: post_fft is unimodular and
-    cancels between the forward intensity and the adjoint residual. A geometry
-    breaking those assumptions raises rather than reconstructing the wrong
-    thing."""
-    pre = np.asarray(propagator.pre_fft)
-    post = np.asarray(propagator.post_fft)
-    pre_i = np.asarray(propagator.pre_ifft)
-    post_i = np.asarray(propagator.post_ifft)
-
-    if (np.asarray(propagator.crop_pad) != 0).any():
-        raise NotImplementedError("this engine does not support crop_pad geometries")
-    if np.abs(np.abs(post) - 1.0).max() > tol:
-        raise NotImplementedError(
-            "a unimodular far-field post-filter is needed; |post_fft| departs from 1 by %.2e"
-            % np.abs(np.abs(post) - 1.0).max()
-        )
-    if np.abs(pre_i - np.conj(post)).max() > tol or np.abs(post_i - np.conj(pre)).max() > tol:
-        raise NotImplementedError("a conjugate-inverse far-field filter pair is needed")
-    if np.abs(pre - 1.0).max() < tol:
-        return None
-    return pre
 
 
-class PtychoModelsEngine(stochastic.EPIE):
+
+
+class PtychoModelsEngine(Geometry, RunLogging, PositionCorrectionEngine):
     """
     Host plumbing shared by the ptychomodels engines. Not registered: it
     solves nothing on its own.
 
+    It sits on PositionCorrectionEngine and not on stochastic.EPIE.
+    The engines here write their own sweep -- engine_iterate and
+    engine_prepare are overridden -- and never call EPIE's
+    fourier_update, object_update, probe_update, center_probe or
+    position_update_local. The whole inheritance was supplying three
+    parameter declarations, which are below. Dropping it removes a base
+    class that also forbids MPI and carries a stochastic engine's
+    adjustment coefficients that nothing here reads.
+
     Defaults:
+
+    [alpha]
+    default = 1.0
+    type = float
+    lowlim = 0.0
+    help = Object step size, and the object learning rate under Adam
+
+    [beta]
+    default = 1.0
+    type = float
+    lowlim = 0.0
+    help = Probe step size, and the probe learning rate under Adam
+
+    [probe_update_start]
+    default = 2
+    type = int
+    lowlim = 0
+    help = Number of iterations before the probe is updated
+
+    [terminal_log]
+    default = auto
+    type = str
+    help = Mirror this process's stdout and stderr into a log file
+    doc = 'auto' writes terminal.log inside the progress directory when
+          plotting is on, else <fslices stem>_terminal.log. An explicit path
+          is used as given; '' disables. A tee the run script installed
+          itself is detected and left alone.
+
+    [plot_interval]
+    default = 0
+    type = int
+    lowlim = 0
+    help = Iterations between diagnostic PNGs, 0 disables
+
+    [plot_dir]
+    default = None
+    type = str
+    help = Directory for the progress figures
+    doc = None auto-creates iteration_progress_<engine>_<stamp>/ beside the
+          working directory, so a folder of runs identifies its solver and
+          its date without the log.
+
+    [plot_style]
+    default = summary
+    type = str
+    help = Which progress figure: 'summary' or 'slices'
+    doc = 'summary' is the summed object phase beside every probe mode with
+          its occupancy -- what a person checks between iterations on a deep
+          stack, and what the Born comparison figures use. 'slices' is the
+          per-slice gallery with zooms, better when the depth structure is
+          the thing being watched.
+
+    [plot_zoom_center]
+    default = None
+    type = tuple
+    help = Fractional (x, y) centre of the object zoom box, origin lower-left
+
+    [plot_phase_clim]
+    default = None
+    type = tuple
+    help = Explicit (vmin, vmax) for the phase panels; None uses percentiles
+
+    [sample_roi]
+    default = None
+    type = tuple
+    help = (y0, y1, x0, x1) window of the object canvas that holds the sample
+    doc = The canvas is larger than the scanned field and its border is
+          never constrained by data: it collects the ring of edge artefacts
+          every near-field reconstruction grows, at a phase far beyond
+          anything in the sample. Diagnostics that reduce over the object --
+          the figure contrast, the Chebyshev cap check -- read this window
+          instead of the whole canvas so the border does not speak for the
+          sample. Values at or below 1 are read as fractions of the canvas,
+          larger ones as pixels. None is the whole canvas.
+
+    [plot_scalebar]
+    default = None
+    type = tuple
+    help = Red scale bars (full_um, zoom_um) on the object panels
+
+    [plot_phase_zero_top]
+    default = False
+    type = bool
+    help = Shift each slice so the background sits at 0 and the bar tops there
 
 
     [number_of_slices]
@@ -180,6 +205,17 @@ class PtychoModelsEngine(stochastic.EPIE):
     help = File path for the slice data
     doc =
 
+    [warm_slices]
+    default = None
+    type = str
+    help = A previous run's fslices file to start the object and probe from
+    doc = Loads BOTH the object stack and the probe, which is the only
+          consistent thing to do: it is their product that fits the data, so
+          a probe that absorbed the object comes with the shrunken stack that
+          matches it. Requires the same slice count and the same scan, since
+          neither the canvas nor the depth is interpolated. None starts from
+          1 + 1e-3 noise as usual.
+
     [shuffle]
     default = False
     type = bool
@@ -198,13 +234,9 @@ class PtychoModelsEngine(stochastic.EPIE):
     doc = Positive integer or ``"auto"``. Padding keeps the real-space pixel
           size and enlarges the propagation grid, which raises the
           angular-spectrum sampling limit for a fixed slice spacing, at pad^2
-          times the pixels per transform. 1 leaves [slice_bandlimit] as the
-          only guard.
-
-    [slice_bandlimit]
-    default = True
-    type = bool
-    help = Apply angular-spectrum anti-aliasing support for slice propagation
+          times the pixels per transform, and is the only guard against
+          aliasing the inter-slice propagation now that no band limit is
+          applied to the kernel.
 
     [device]
     default = cuda
@@ -222,8 +254,24 @@ class PtychoModelsEngine(stochastic.EPIE):
           0 leaves the host's setting alone. Ignored on cuda.
     """
 
+    #: the scan models these engines accept. Formerly inherited from the
+    #: stochastic base; declared here now that they sit on
+    #: PositionCorrectionEngine directly.
+    SUPPORTED_MODELS = [Full, Vanilla, Bragg3dModel, BlockVanilla, BlockFull]
+
     #: step rules the subclass accepts; the first is its default
     STEPS = ()
+    #: step rules that go through _update_batch: a gradient formed over the
+    #: whole batch and applied at once, rather than a per-view proposal the
+    #: subclass has to combine. Dispatching on this rather than on the
+    #: literal 'adam' is what lets another gradient rule exist.
+    GRADIENT_STEPS = ("adam",)
+
+    #: step rules that may take batch_size > 1. 'adam' is a gradient rule
+    #: with no ordering. A projection rule qualifies only if the subclass
+    #: implements _update_views, i.e. it combines the batch's proposals
+    #: itself instead of writing them back one over another.
+    BATCHED_STEPS = ("adam",)
     #: what the subclass calls itself in the slice file
     MODEL = "ptychomodels"
 
@@ -237,17 +285,21 @@ class PtychoModelsEngine(stochastic.EPIE):
             torch.set_num_threads(cpu_threads)
             logger.info("torch threads %d -> %d for the CPU run"
                         % (self._threads, cpu_threads))
-        self._step = str(self.p.step or self.STEPS[0]).lower()
+        # An engine that offers one rule does not declare [step] at all: the
+        # rule is the engine. Only the engines with a genuine choice -- the
+        # projection family's dm/raar, multislice's 3pie/adam -- carry it.
+        self._step = str(self.p.get("step", None) or self.STEPS[0]).lower()
         if self._step not in self.STEPS:
             raise ValueError(
-                "step must be one of %s, got %r" % (sorted(self.STEPS), self.p.step)
+                "step must be one of %s, got %r" % (sorted(self.STEPS), self._step)
             )
         self._batch = max(1, int(self.p.batch_size))
-        if self._batch > 1 and self._step != "adam":
+        if self._batch > 1 and self._step not in self.BATCHED_STEPS:
             raise ValueError(
-                "batch_size %d needs step 'adam': %r is Gauss-Seidel over "
+                "batch_size %d needs one of %s: %r is Gauss-Seidel over "
                 "positions and a batch is a different algorithm, not an "
-                "approximation of it" % (self._batch, self._step)
+                "approximation of it"
+                % (self._batch, sorted(self.BATCHED_STEPS), self._step)
             )
         self._configure()
         self._setup_infra()
@@ -289,10 +341,6 @@ class PtychoModelsEngine(stochastic.EPIE):
         """Read the model-specific parameters and log what will be run.
         Called before the device arrays exist."""
 
-    def _build_propagators(self, H1, n_slices):
-        """Turn the single-gap kernel into whatever the model steps with.
-        H1 is already on the device, shaped (1, 1, 1, *grid)."""
-        self.H1 = H1
 
     def _core_fn(self):
         """The per-view region handed to torch.compile when p.compile."""
@@ -301,81 +349,25 @@ class PtychoModelsEngine(stochastic.EPIE):
     def _update_view(self, pos, do_probe):
         raise NotImplementedError
 
+    def _update_views(self, positions, do_probe):
+        """One SIMULTANEOUS update of a batch of positions, for a
+        projection rule listed in BATCHED_STEPS.
+
+        The batch's per-position proposals overlap wherever the scan
+        does, so an implementation has to combine them onto the object
+        once rather than write them back in turn — writing them in turn
+        is the Gauss-Seidel sweep with stale reads, which is neither
+        algorithm. Not reached unless batch_size > 1."""
+        raise NotImplementedError(
+            "%s lists a batched projection step but implements no "
+            "_update_views" % type(self).__name__
+        )
+
     def _result_info(self, info):
         """Add model-specific fields to the slice file."""
 
     # ---- device setup ---------------------------------------------------
 
-    def _setup_infra(self):
-        N = int(self.p.number_of_slices)
-        self._obs = next(iter(self.ob.storages.values()))
-        self._prs = next(iter(self.pr.storages.values()))
-        self.Mp, self.fny, self.fnx = self._prs.data.shape
-        self.ony, self.onx = self._obs.data.shape[-2:]
-
-        self._object = slice_containers(self.ob, N)
-        self._probe = [self.pr]
-        seed = int(self.p.seed)
-        rng = np.random.default_rng(seed if seed else None)
-        ob0 = np.ones_like(self._obs.data[0])
-        for i in range(N):
-            noise = (rng.random(ob0.shape) - 0.5) + 1j * (rng.random(ob0.shape) - 0.5)
-            for st in self._object[i].storages.values():
-                st.data[0][:] = ob0 + 1e-3 * noise
-        logger.info(
-            "object start: 1 + 1e-3 noise, seed %s" % (seed if seed else "free (not reproducible)")
-        )
-
-        oID = next(iter(self._object[0].S))
-        self.ob_g = torch.as_tensor(
-            np.stack([self._object[i].S[oID].data[0] for i in range(N)]),
-            dtype=torch.complex64,
-            device=self._device,
-        )
-        self.pr_g = torch.as_tensor(
-            np.ascontiguousarray(self._prs.data), dtype=torch.complex64, device=self._device
-        )
-        self._order_rng = np.random.default_rng(seed + 1) if seed else None
-
-        geom = next(iter(self.ptycho.model.scans.values())).geometries[0]
-        spad = self.p.get("slice_pad", 1)
-        if isinstance(spad, str) and spad.strip().lower() != "auto":
-            spad = int(spad)
-        # one slice: nothing for the pad to protect, at pad^2 the pixels
-        self._pad = 1 if N == 1 else normalize_slice_pad(
-            spad, geom.shape, geom.resolution, float(np.ravel(geom.energy)[0]), self.p.slice_thickness
-        )
-        self.det_shape = tuple(int(v) for v in geom.shape)
-        step, pshape = slice_step_kernel(
-            geom, self.p.slice_thickness, N, pad=self._pad,
-            bandlimit=bool(self.p.get("slice_bandlimit", True)),
-        )
-        logger.info(
-            "inter-slice propagation grid: %dx%d (pad %d of the %dx%d frame)"
-            % (pshape + (self._pad,) + self.det_shape)
-        )
-        H1 = torch.as_tensor(step, dtype=torch.complex64, device=self._device).view(
-            1, 1, 1, *pshape
-        )
-        self._build_propagators(H1, N)
-        self._grid = pshape
-        self._off = (pshape[0] - self.det_shape[0]) // 2
-        self._centre = (
-            Ellipsis,
-            slice(self._off, self._off + self.det_shape[0]),
-            slice(self._off, self._off + self.det_shape[1]),
-        )
-
-        chirp = farfield_chirp(next(iter(self.di.views.values())).pod.geometry.propagator)
-        self._chirp = (
-            None if chirp is None
-            else torch.as_tensor(chirp, dtype=torch.complex64, device=self._device)
-        )
-        self._collect_views()
-        self._err_history = []
-        self._support = None  # filled in engine_prepare, see there
-        self._report_illumination_scale()
-        self._probe_power = float(self.pr_g.abs().square().sum())
 
     def _report_illumination_scale(self):
         """Warn when the probe is far off the data's amplitude scale.
@@ -393,46 +385,6 @@ class PtychoModelsEngine(stochastic.EPIE):
                 "it up in one step" % mismatch
             )
 
-    def _collect_views(self):
-        names = sorted(n for n, v in self.di.views.items() if v.active)
-        rows, cols, amps, masks = [], [], [], []
-        trivial = True
-        for n in names:
-            pod = self.di.views[n].pod
-            lo = np.asarray(pod.ob_view.dlow, dtype=np.int64)
-            rows.append(np.arange(lo[0], lo[0] + self.fny))
-            cols.append(np.arange(lo[1], lo[1] + self.fnx))
-            # into the package's frame: intensity() fftshifts the model, so the
-            # data is shifted with it. Without this every model pixel is paired
-            # with the datum half a period away, which still "converges".
-            I = np.fft.fftshift(np.asarray(self.di.views[n].data, dtype=np.float64))
-            amps.append(np.sqrt(np.maximum(I, 0.0)))
-            m = (
-                np.ones_like(I, dtype=bool)
-                if pod.mask is None
-                else np.fft.fftshift(np.asarray(pod.mask) > 0)
-            )
-            trivial = trivial and bool(m.all())
-            masks.append(m)
-
-        self.n_pos = len(names)
-        dev = self._device
-        # patches are contiguous rectangles, so the origins are all that is
-        # needed; kept on the host because basic slicing wants Python ints
-        self.origins = np.stack([np.array([r[0], c[0]]) for r, c in zip(rows, cols)])
-        self.rows = torch.as_tensor(np.stack(rows), device=dev)
-        self.cols = torch.as_tensor(np.stack(cols), device=dev)
-        self.amp_dat = torch.as_tensor(np.stack(amps), dtype=torch.float32, device=dev)
-        self.maskb = (
-            None if trivial
-            else torch.as_tensor(np.stack(masks), dtype=torch.float32, device=dev)
-        )
-        # maskb is shifted, with amp_dat, where the error is evaluated; the
-        # correction lives in the model's unshifted frame and needs its own copy
-        self._mask_model = (
-            None if self.maskb is None
-            else torch.fft.ifftshift(self.maskb, dim=(-2, -1))
-        )
 
     def engine_prepare(self):
         """Pick up the probe support, which only exists by this point.
@@ -441,7 +393,9 @@ class PtychoModelsEngine(stochastic.EPIE):
         engine_initialize runs earlier and would silently get an empty dict,
         leaving the probe unconstrained without any error. Fetched once, not
         per position, which would be a host transfer per view."""
-        super().engine_prepare()
+        # BaseEngine.engine_prepare is abstract and the stochastic base's
+        # was a no-op, so there is nothing to defer to: this is the whole
+        # of it.
         support = self._probe_support.get(next(iter(self._probe[0].S)))
         self._support = (
             None
@@ -489,56 +443,34 @@ class PtychoModelsEngine(stochastic.EPIE):
         for k, pos in enumerate(positions):
             canvas.grad[self._window(pos)] += grad[k]
 
-    def _probe_on_grid(self):
-        if self._pad == 1:
-            return self.pr_g[None]
-        grid = self.pr_g.new_zeros((self.Mp, *self._grid))
-        grid[self._centre] = self.pr_g
-        return grid[None]
 
-    def _to_detector(self, psi_k):
-        """Model far field on the padded grid to the detector frame. A crop does
-        not commute with propagation, so the field is carried to the exit plane
-        and cropped there."""
-        if self._pad == 1 and self._chirp is None:
-            return psi_k
-        exit_wave = torch.fft.ifft2(psi_k, norm="ortho")[self._centre]
-        if self._chirp is not None:
-            exit_wave = self._chirp * exit_wave
-        return torch.fft.fft2(exit_wave, norm="ortho")
 
-    def _from_detector(self, correction):
-        """The adjoint of _to_detector: the detector-frame residual back onto
-        the padded grid the recursion runs on."""
-        if self._pad == 1 and self._chirp is None:
-            return correction
-        frame = torch.fft.ifft2(correction, norm="ortho")
-        if self._chirp is not None:
-            frame = self._chirp.conj() * frame
-        padded = frame.new_zeros(frame.shape[:-2] + self._grid)
-        padded[self._centre] = frame
-        return torch.fft.fft2(padded, norm="ortho")
 
-    def _exit_to_detector(self, exit_wave):
-        """Exit wave on the propagation grid to the detector-frame spectrum in
-        one transform: the same result as _to_detector(fft2(w)), which would
-        undo the transform first."""
-        w = exit_wave[self._centre] if self._pad != 1 else exit_wave
-        if self._chirp is not None:
-            w = self._chirp * w
-        return torch.fft.fft2(w, norm="ortho")
 
-    def _exit_from_detector(self, correction):
-        """The adjoint of _exit_to_detector: a detector-frame correction back to
-        a real-space one on the propagation grid."""
-        frame = torch.fft.ifft2(correction, norm="ortho")
-        if self._chirp is not None:
-            frame = self._chirp.conj() * frame
-        if self._pad == 1:
-            return frame
-        padded = frame.new_zeros(frame.shape[:-2] + self._grid)
-        padded[self._centre] = frame
-        return padded
+
+
+
+    def _sample_roi(self):
+        """(row_slice, col_slice) of the canvas the sample lives in.
+
+        From p.sample_roi, as (y0, y1, x0, x1) in canvas pixels or, for
+        values at or below 1, in fractions of the canvas. None, or a
+        window that does not intersect the canvas, gives the whole thing.
+        """
+        roi = self.p.get("sample_roi", None)
+        ny, nx = (int(v) for v in self.ob_g.shape[-2:])
+        if roi is None:
+            return (slice(None), slice(None))
+        y0, y1, x0, x1 = (float(v) for v in roi)
+        def px(v, n):
+            return int(round(v * n)) if abs(v) <= 1.0 else int(round(v))
+        y0, y1 = sorted((max(0, px(y0, ny)), min(ny, px(y1, ny))))
+        x0, x1 = sorted((max(0, px(x0, nx)), min(nx, px(x1, nx))))
+        if y1 - y0 < 2 or x1 - x0 < 2:
+            logger.warning("sample_roi %s is empty on a %dx%d canvas; "
+                           "using the whole canvas" % (roi, ny, nx))
+            return (slice(None), slice(None))
+        return (slice(y0, y1), slice(x0, x1))
 
     def _crop(self, grid):
         """Back from the padded propagation grid to the detector frame."""
@@ -584,16 +516,23 @@ class PtychoModelsEngine(stochastic.EPIE):
             do_probe = self.curiter >= self.p.probe_update_start
             self._err = torch.zeros(3, dtype=torch.float64, device=self._device)
             order = self._position_order()
-            if self._step == "adam":
+            if self._step in self.GRADIENT_STEPS:
                 # one path at every batch size, so batch 1 cannot drift from it
                 for start in range(0, len(order), self._batch):
                     self._update_batch(order[start:start + self._batch], do_probe)
+            elif self._batch > 1:
+                # a projection rule over a batch: the subclass has to
+                # combine the batch's proposals, see _update_views
+                for start in range(0, len(order), self._batch):
+                    self._update_views(order[start:start + self._batch], do_probe)
             else:
                 for pos in order:
                     self._update_view(int(pos), do_probe)
             err = (self._err / float(self.n_pos)).cpu().numpy()
             self._err_history.append(err.copy())
             self.curiter += 1
+            if self._plot_int and self.curiter % self._plot_int == 0:
+                self._plot_progress()
         return {"all": err}
 
     @torch.no_grad()
@@ -622,6 +561,33 @@ class PtychoModelsEngine(stochastic.EPIE):
         if self._threads is not None:
             torch.set_num_threads(self._threads)
         return super().engine_finalize()
+
+    def _plot_progress(self):
+        """The progress figures for this iteration. Diagnostics only --
+        nothing here is read back into the reconstruction."""
+        # detached: on the adam path these are leaf tensors carrying grad,
+        # and the figures are diagnostics that must not touch the graph
+        err = float(self._err_history[-1][0]) if self._err_history else None
+        if str(self.p.get("plot_style", "summary")) == "summary":
+            plot_summary(
+                self.pr_g, self.ob_g, self.curiter, self.plot_progress_dir,
+                psize=float(np.mean(self._obs.psize)),
+                title="%s, %s" % (type(self).__name__, self.MODEL),
+                err=err, roi=self._sample_roi(),
+            )
+        else:
+            plot_progress(
+                self.pr_g.detach(), self.ob_g.detach(),
+                self.curiter, self.plot_progress_dir,
+                psize=tuple(float(v) for v in self._obs.psize),
+                engine_name=type(self).__name__,
+                zoom_center=self.p.get("plot_zoom_center", None),
+                phase_clim=self.p.get("plot_phase_clim", None),
+                scalebar=self.p.get("plot_scalebar", None),
+                phase_zero_top=bool(self.p.get("plot_phase_zero_top", False)),
+            )
+        plot_error_history(self._err_history, self.plot_progress_dir,
+                           engine_name=type(self).__name__)
 
     def _write_slices(self):
         """Host-side mirror of the device store, then the product object in
