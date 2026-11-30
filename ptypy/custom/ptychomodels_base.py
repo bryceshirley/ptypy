@@ -91,6 +91,32 @@ def slice_step_kernel(geom, slice_thickness, n_slices, pad=1, bandlimit=True):
     return kernel, pshape
 
 
+def nearfield_detector_kernel(geom, pad=1):
+    """ptypy's angular-spectrum kernel from the exit plane to a near-field
+    detector, over the geometry's own distance, on the (optionally padded)
+    propagation grid, as [*pshape] complex128 in FFT order.
+
+    The detector wave is then ifft2(K * fft2(exit)): the engines'
+    _to_detector family applies it in place of the far-field transform.
+    The data needs no different handling: the package fftshifts the model
+    intensity and the host fftshifts the data with it, so model and datum
+    stay paired pixel for pixel in either geometry."""
+    from ptypy.core import geometry
+    from ptypy.utils import Param
+
+    pshape = tuple(int(v) * int(pad) for v in geom.shape)
+    gpar = Param()
+    gpar.energy = float(np.ravel(geom.energy)[0])
+    gpar.psize = geom.resolution
+    gpar.shape = pshape
+    gpar.propagation = "nearfield"
+    gpar.distance = float(geom.distance)
+    G = geometry.Geo(owner=None, pars=gpar)
+    return np.nan_to_num(
+        np.asarray(geometry.get_propagator(G.p, dtype=np.complex128).kernel, dtype=np.complex128)
+    )
+
+
 def farfield_chirp(propagator, tol=1e-5):
     """The entrance-plane chirp of a ptypy far-field propagator, or None when
     the geometry needs none. Only pre_fft is kept: post_fft is unimodular and
@@ -230,6 +256,8 @@ class PtychoModelsEngine(stochastic.EPIE):
     def engine_initialize(self):
         super().engine_initialize()
         self._device = torch.device(self.p.device)
+        # MPS has no float64; the error accumulator drops to float32 there
+        self._acc_dtype = torch.float32 if self._device.type == "mps" else torch.float64
         self._threads = None
         cpu_threads = int(self.p.cpu_threads)
         if self._device.type == "cpu" and 0 < cpu_threads < torch.get_num_threads():
@@ -255,7 +283,10 @@ class PtychoModelsEngine(stochastic.EPIE):
         if bool(self.p.compile):
             # fullgraph: a break anywhere gives the kernel launches back
             mode = str(self.p.compile_mode)
-            self._core = torch.compile(self._core, mode=mode, fullgraph=True)
+            # dynamic=False: every view has the same shapes, and a recompile
+            # with symbolic sizes trips inductor's Metal codegen (no
+            # PythonMod printer on MPS, torch 2.12)
+            self._core = torch.compile(self._core, mode=mode, fullgraph=True, dynamic=False)
             logger.info("per-view model region compiled (%s, fullgraph)" % mode)
         if self._step == "adam":
             # alpha and beta are the learning rates here, not a second pair;
@@ -366,11 +397,22 @@ class PtychoModelsEngine(stochastic.EPIE):
             slice(self._off, self._off + self.det_shape[1]),
         )
 
-        chirp = farfield_chirp(next(iter(self.di.views.values())).pod.geometry.propagator)
-        self._chirp = (
-            None if chirp is None
-            else torch.as_tensor(chirp, dtype=torch.complex64, device=self._device)
-        )
+        self._nearfield = str(geom.p.propagation).lower() == "nearfield"
+        if self._nearfield:
+            # exit plane -> detector by angular spectrum over the camera length
+            self._chirp = None
+            self._nf_kernel = torch.as_tensor(
+                nearfield_detector_kernel(geom, self._pad),
+                dtype=torch.complex64, device=self._device,
+            )
+            logger.info("near-field detector: angular spectrum over %.4g m" % geom.distance)
+        else:
+            self._nf_kernel = None
+            chirp = farfield_chirp(next(iter(self.di.views.values())).pod.geometry.propagator)
+            self._chirp = (
+                None if chirp is None
+                else torch.as_tensor(chirp, dtype=torch.complex64, device=self._device)
+            )
         self._collect_views()
         self._err_history = []
         self._support = None  # filled in engine_prepare, see there
@@ -499,7 +541,10 @@ class PtychoModelsEngine(stochastic.EPIE):
     def _to_detector(self, psi_k):
         """Model far field on the padded grid to the detector frame. A crop does
         not commute with propagation, so the field is carried to the exit plane
-        and cropped there."""
+        and cropped there. Near field: the detector wave is the spectrum
+        stepped by the camera-length kernel and taken back to real space."""
+        if self._nf_kernel is not None:
+            return self._crop(torch.fft.ifft2(self._nf_kernel * psi_k, norm="ortho"))
         if self._pad == 1 and self._chirp is None:
             return psi_k
         exit_wave = torch.fft.ifft2(psi_k, norm="ortho")[self._centre]
@@ -510,6 +555,8 @@ class PtychoModelsEngine(stochastic.EPIE):
     def _from_detector(self, correction):
         """The adjoint of _to_detector: the detector-frame residual back onto
         the padded grid the recursion runs on."""
+        if self._nf_kernel is not None:
+            return self._nf_kernel.conj() * torch.fft.fft2(self._pad_grid(correction), norm="ortho")
         if self._pad == 1 and self._chirp is None:
             return correction
         frame = torch.fft.ifft2(correction, norm="ortho")
@@ -523,6 +570,8 @@ class PtychoModelsEngine(stochastic.EPIE):
         """Exit wave on the propagation grid to the detector-frame spectrum in
         one transform: the same result as _to_detector(fft2(w)), which would
         undo the transform first."""
+        if self._nf_kernel is not None:
+            return self._to_detector(torch.fft.fft2(exit_wave, norm="ortho"))
         w = exit_wave[self._centre] if self._pad != 1 else exit_wave
         if self._chirp is not None:
             w = self._chirp * w
@@ -531,9 +580,20 @@ class PtychoModelsEngine(stochastic.EPIE):
     def _exit_from_detector(self, correction):
         """The adjoint of _exit_to_detector: a detector-frame correction back to
         a real-space one on the propagation grid."""
+        if self._nf_kernel is not None:
+            return torch.fft.ifft2(self._from_detector(correction), norm="ortho")
         frame = torch.fft.ifft2(correction, norm="ortho")
         if self._chirp is not None:
             frame = self._chirp.conj() * frame
+        if self._pad == 1:
+            return frame
+        padded = frame.new_zeros(frame.shape[:-2] + self._grid)
+        padded[self._centre] = frame
+        return padded
+
+    def _pad_grid(self, frame):
+        """The detector frame onto the padded propagation grid, zeros outside;
+        the adjoint of _crop."""
         if self._pad == 1:
             return frame
         padded = frame.new_zeros(frame.shape[:-2] + self._grid)
@@ -570,7 +630,7 @@ class PtychoModelsEngine(stochastic.EPIE):
                 (weight * (model - I_dat) ** 2 / (I_dat + 1.0)).sum() / norm,
                 model.new_zeros(()),
             ]
-        ).double()
+        ).to(self._acc_dtype)
 
     def _position_order(self):
         if not self.p.shuffle:
@@ -582,7 +642,7 @@ class PtychoModelsEngine(stochastic.EPIE):
         err = None
         for _ in range(num):
             do_probe = self.curiter >= self.p.probe_update_start
-            self._err = torch.zeros(3, dtype=torch.float64, device=self._device)
+            self._err = torch.zeros(3, dtype=self._acc_dtype, device=self._device)
             order = self._position_order()
             if self._step == "adam":
                 # one path at every batch size, so batch 1 cannot drift from it
