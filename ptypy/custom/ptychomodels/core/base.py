@@ -278,6 +278,8 @@ class PtychoModelsEngine(Geometry, RunLogging, PositionCorrectionEngine):
     def engine_initialize(self):
         super().engine_initialize()
         self._device = torch.device(self.p.device)
+        # MPS has no float64; the error accumulator drops to float32 there
+        self._acc_dtype = torch.float32 if self._device.type == "mps" else torch.float64
         self._threads = None
         cpu_threads = int(self.p.cpu_threads)
         if self._device.type == "cpu" and 0 < cpu_threads < torch.get_num_threads():
@@ -502,7 +504,7 @@ class PtychoModelsEngine(Geometry, RunLogging, PositionCorrectionEngine):
                 (weight * (model - I_dat) ** 2 / (I_dat + 1.0)).sum() / norm,
                 model.new_zeros(()),
             ]
-        ).double()
+        ).to(self._acc_dtype)
 
     def _position_order(self):
         if not self.p.shuffle:
@@ -514,7 +516,7 @@ class PtychoModelsEngine(Geometry, RunLogging, PositionCorrectionEngine):
         err = None
         for _ in range(num):
             do_probe = self.curiter >= self.p.probe_update_start
-            self._err = torch.zeros(3, dtype=torch.float64, device=self._device)
+            self._err = torch.zeros(3, dtype=self._acc_dtype, device=self._device)
             order = self._position_order()
             if self._step in self.GRADIENT_STEPS:
                 # one path at every batch size, so batch 1 cannot drift from it

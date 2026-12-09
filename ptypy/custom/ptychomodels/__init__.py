@@ -5,4 +5,4 @@ together with the rules that step it. Importing this registers every
 engine with ptypy.
 """
 
-from . import born, chebyshev, multislice, paper3pie  # noqa: F401
+from . import born, chebyshev, chin4b, multislice  # noqa: F401

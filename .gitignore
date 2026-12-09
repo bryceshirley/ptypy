@@ -33,3 +33,4 @@ pip-wheel-metadata/
 docs/_build
 data/
 slices.h5
+thickptycho-results/

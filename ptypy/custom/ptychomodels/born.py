@@ -1008,7 +1008,7 @@ class FirstBornProjectionalRecons(IntersliceBornModel):
         err = None
         for _ in range(num):
             do_probe = self.curiter >= self.p.probe_update_start
-            self._err = torch.zeros(3, dtype=torch.float64, device=self._device)
+            self._err = torch.zeros(3, dtype=self._acc_dtype, device=self._device)
             self._zero_accumulators()
             for start in range(0, self.n_pos, self._chunk):
                 self.fourier_update_chunk(start)
@@ -1043,7 +1043,7 @@ class FirstBornProjectionalRecons(IntersliceBornModel):
         poisson = (weight * (model - I_dat) ** 2 / (I_dat + 1.0)).sum(dim=(-2, -1))
         self._err += torch.stack(
             [(amp / norm).sum(), (poisson / norm).sum(), model.new_zeros(())]
-        ).double()
+        ).to(self._acc_dtype)
 
     def _probes(self, gauge, probe):
         """P_j for the current probe, built once and held until it moves.
